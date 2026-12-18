@@ -10,7 +10,7 @@ final class StickerLibraryTests: XCTestCase {
         return (root, account)
     }
 
-    func testScanMergesCacheOccurrencesAndExcludesPersist() throws {
+    func testScanMergesCacheAndPersistOccurrences() throws {
         let (root, account) = try makeAccountRoot()
         defer { try? FileManager.default.removeItem(at: root) }
 
@@ -19,10 +19,10 @@ final class StickerLibraryTests: XCTestCase {
         let persist = account.accountDirectory.appendingPathComponent("business/emoticon/Persist/cc", isDirectory: true)
 
         let idA = TestSupport.hexID(0x11) // duplicate across months -> latest wins
-        let idB = TestSupport.hexID(0x22) // cache + persist -> excluded
+        let idB = TestSupport.hexID(0x22) // cache + persist, same mtime -> cache preferred
         let idC = TestSupport.hexID(0x33) // cache only, old
         let idD = TestSupport.hexID(0x44) // cache only, newest (tie with F)
-        let idE = TestSupport.hexID(0x55) // persist only -> excluded
+        let idE = TestSupport.hexID(0x55) // persist only -> included
         let idF = TestSupport.hexID(0x66) // cache only, newest (tie with D)
 
         let tOld = Date(timeIntervalSince1970: 1_000_000)
@@ -47,14 +47,45 @@ final class StickerLibraryTests: XCTestCase {
         XCTAssertEqual(scan.cacheFileCount, 6)
         XCTAssertEqual(scan.persistFileCount, 2)
         XCTAssertEqual(scan.persistedIDs, Set([idB, idE]))
-        XCTAssertEqual(scan.stickers.map(\.id), [idD, idF, idA, idC])
-        XCTAssertTrue(scan.stickers.allSatisfy { $0.source == .cache })
-        XCTAssertTrue(scan.stickers.allSatisfy { !scan.persistedIDs.contains($0.id) })
+        XCTAssertEqual(scan.stickers.map(\.id), [idB, idD, idE, idF, idA, idC])
+        // Same mtime on cache + Persist: keep the cache copy as the source.
+        XCTAssertEqual(scan.stickers.first(where: { $0.id == idB })?.source, .cache)
+        XCTAssertEqual(
+            scan.stickers.first(where: { $0.id == idB })?.sourceURL.standardizedFileURL,
+            cacheNov.appendingPathComponent(idB).standardizedFileURL
+        )
+        // Persist-only stickers (e.g. newly favourited/received) are included.
+        XCTAssertEqual(scan.stickers.first(where: { $0.id == idE })?.source, .persisted)
+        XCTAssertEqual(
+            scan.stickers.first(where: { $0.id == idE })?.sourceURL.standardizedFileURL,
+            persist.appendingPathComponent(idE).standardizedFileURL
+        )
 
         let stickerA = try XCTUnwrap(scan.stickers.first(where: { $0.id == idA }))
         XCTAssertEqual(stickerA.sourceURL.standardizedFileURL, decAURL.standardizedFileURL)
         XCTAssertEqual(stickerA.modifiedAt.timeIntervalSince1970, tNew.timeIntervalSince1970, accuracy: 0.01)
         XCTAssertEqual(stickerA.fileSize, Data("dec-a-newer".utf8).count)
+    }
+
+    func testScanPrefersNewerPersistCopyOverCacheCopy() throws {
+        let (root, account) = try makeAccountRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let cacheDir = account.accountDirectory.appendingPathComponent("cache/2026-12/Emoticon/aa", isDirectory: true)
+        let persistDir = account.accountDirectory.appendingPathComponent("business/emoticon/Persist/bb", isDirectory: true)
+        let id = TestSupport.hexID(0x77)
+        let tCache = Date(timeIntervalSince1970: 1_000_000)
+        let tPersist = Date(timeIntervalSince1970: 2_000_000)
+        try TestSupport.write(Data("cache-old".utf8), to: cacheDir.appendingPathComponent(id), mtime: tCache)
+        let persistURL = persistDir.appendingPathComponent(id)
+        try TestSupport.write(Data("persist-newer".utf8), to: persistURL, mtime: tPersist)
+
+        let scan = try StickerLibrary.scan(account: account)
+        let sticker = try XCTUnwrap(scan.stickers.first(where: { $0.id == id }))
+        XCTAssertEqual(sticker.source, .persisted)
+        XCTAssertEqual(sticker.sourceURL.standardizedFileURL, persistURL.standardizedFileURL)
+        XCTAssertEqual(sticker.modifiedAt.timeIntervalSince1970, tPersist.timeIntervalSince1970, accuracy: 0.01)
+        XCTAssertEqual(sticker.fileSize, Data("persist-newer".utf8).count)
     }
 
     func testScanEmptyAccountReturnsEmptyList() throws {

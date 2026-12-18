@@ -50,7 +50,7 @@ enum SmokeTest {
             print("\n-- Library --")
             print("cache files: \(scan.cacheFileCount), persist files: \(scan.persistFileCount), persisted IDs: \(scan.persistedIDs.count), recent stickers: \(scan.stickers.count)")
             check(!scan.stickers.isEmpty, "recent sticker list is not empty")
-            check(scan.stickers.allSatisfy { !scan.persistedIDs.contains($0.id) }, "recent list excludes Persist IDs")
+            check(scan.persistedIDs.isSubset(of: Set(scan.stickers.map(\.id))), "Persist IDs are included in sticker list")
             check(Set(scan.stickers.map(\.id)).count == scan.stickers.count, "sticker IDs are unique")
             let sortedOK = zip(scan.stickers, scan.stickers.dropFirst()).allSatisfy { $0.modifiedAt >= $1.modifiedAt }
             check(sortedOK, "sorted newest first")

@@ -79,15 +79,16 @@ public enum StickerLibraryError: Error, LocalizedError, Equatable {
 }
 
 public struct StickerScanResult: Equatable, Sendable {
-    /// New, cached stickers only (IDs that also exist in Persist are excluded
-    /// because those are saved/favourited stickers, not recent arrivals).
+    /// All unique stickers found in `cache/*/Emoticon` and
+    /// `business/emoticon/Persist` (including re-used favourites). For each
+    /// logical ID the occurrence with the newest modification date wins.
     /// Sorted newest first; ties broken by ID ascending.
     public let stickers: [Sticker]
     /// Number of encrypted files found in `cache/*/Emoticon` (excluding .thumb).
     public let cacheFileCount: Int
     /// Number of encrypted files found in `business/emoticon/Persist`.
     public let persistFileCount: Int
-    /// Unique logical IDs present in Persist (used for exclusion/diagnostics).
+    /// Unique logical IDs present in Persist (diagnostics only).
     public let persistedIDs: Set<String>
 
     public init(stickers: [Sticker], cacheFileCount: Int, persistFileCount: Int, persistedIDs: Set<String> = []) {
@@ -98,16 +99,17 @@ public struct StickerScanResult: Equatable, Sendable {
     }
 }
 
-/// Scans WeChat's encrypted emoticon storage and builds the "recently received"
-/// sticker list:
+/// Scans WeChat's encrypted emoticon storage and builds the sticker list:
 ///
 /// - `cache/YYYY-MM/Emoticon/<xx>/<id>` holds recently received/used stickers.
 /// - `business/emoticon/Persist/<xx>/<id>` holds saved/favourited stickers.
+///   Favourites are included too: WeChat touches/copies a favourite when it is
+///   sent again, so its mtime reflects the latest use and must not be hidden.
 /// - `.thumb` files are encrypted thumbnails and are ignored.
 ///
-/// Multiple cache occurrences of the same logical ID (e.g. an older month and
-/// a newer variant) are merged keeping the newest modification date and its
-/// file. IDs that exist in Persist are excluded from the recent list.
+/// Multiple occurrences of the same logical ID (across cache months and/or
+/// Persist) are merged keeping the newest modification date and its file.
+/// On an exact mtime tie the cache copy is preferred.
 public enum StickerLibrary {
     public static func isStickerFileName(_ name: String) -> Bool {
         guard name.count == 32 else { return false }
@@ -139,10 +141,11 @@ public enum StickerLibrary {
             throw error
         }
 
-        struct CacheEntry {
+        struct Entry {
             let url: URL
             let modifiedAt: Date
             let fileSize: Int
+            var source: StickerSource
         }
 
         let cacheDirectories = account.cacheEmoticonDirectories()
@@ -173,46 +176,68 @@ public enum StickerLibrary {
             }
         }
 
-        // 1. Persisted/favourited IDs.
+        // 1. Persisted/favourited stickers, merging duplicates by newest mtime.
         var persistedIDs = Set<String>()
         var persistFileCount = 0
-        enumerateStickerFiles(in: account.persistDirectory) { id, _, _, _ in
+        var persistentEntries: [String: Entry] = [:]
+        enumerateStickerFiles(in: account.persistDirectory) { id, url, mtime, size in
             persistedIDs.insert(id)
             persistFileCount += 1
+            if let existing = persistentEntries[id] {
+                let isNewer = mtime > existing.modifiedAt
+                let isSameTimeEarlierPath = mtime == existing.modifiedAt && url.path < existing.url.path
+                if isNewer || isSameTimeEarlierPath {
+                    persistentEntries[id] = Entry(url: url, modifiedAt: mtime, fileSize: size, source: .persisted)
+                }
+            } else {
+                persistentEntries[id] = Entry(url: url, modifiedAt: mtime, fileSize: size, source: .persisted)
+            }
         }
 
-        // 2. Cache IDs, merging duplicate occurrences by newest mtime.
+        // 2. Cache stickers, merging duplicate occurrences by newest mtime.
         var cacheFileCount = 0
-        var cacheEntries: [String: CacheEntry] = [:]
+        var entries: [String: Entry] = [:]
         for dir in cacheDirectories {
             enumerateStickerFiles(in: dir) { id, url, mtime, size in
                 cacheFileCount += 1
-                if let existing = cacheEntries[id] {
+                if let existing = entries[id] {
                     let isNewer = mtime > existing.modifiedAt
                     let isSameTimeEarlierPath = mtime == existing.modifiedAt && url.path < existing.url.path
                     if isNewer || isSameTimeEarlierPath {
-                        cacheEntries[id] = CacheEntry(url: url, modifiedAt: mtime, fileSize: size)
+                        entries[id] = Entry(url: url, modifiedAt: mtime, fileSize: size, source: .cache)
                     }
                 } else {
-                    cacheEntries[id] = CacheEntry(url: url, modifiedAt: mtime, fileSize: size)
+                    entries[id] = Entry(url: url, modifiedAt: mtime, fileSize: size, source: .cache)
                 }
             }
         }
 
-        if let denied = permissionDeniedURL, cacheEntries.isEmpty, persistedIDs.isEmpty {
+        // 3. Merge Persist copies: a favourite that was re-sent/used again has
+        // a fresh mtime and must show up at the top just like a cached sticker.
+        // On equal mtimes keep the cache copy (source of recently used stickers).
+        for (id, persistEntry) in persistentEntries {
+            if let existing = entries[id] {
+                if persistEntry.modifiedAt > existing.modifiedAt {
+                    entries[id] = persistEntry
+                }
+            } else {
+                entries[id] = persistEntry
+            }
+        }
+
+        if let denied = permissionDeniedURL, entries.isEmpty, persistedIDs.isEmpty {
             throw StickerLibraryError.permissionDenied(denied)
         }
         if !sawStickerDirectory {
             throw StickerLibraryError.noStickerData(account.accountDirectory)
         }
 
-        let stickers: [Sticker] = cacheEntries
-            .filter { !persistedIDs.contains($0.key) }
+        let stickers: [Sticker] = entries
             .map { id, entry in
                 Sticker(
                     id: id,
                     sourceURL: entry.url,
-                    source: .cache,
+                    source: entry.source,
                     modifiedAt: entry.modifiedAt,
                     fileSize: entry.fileSize
                 )
