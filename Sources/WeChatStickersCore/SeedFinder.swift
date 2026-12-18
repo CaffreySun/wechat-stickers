@@ -37,17 +37,10 @@ public enum SeedStore {
         return state
     }
 
-    public static func loadSeed(wxid: String, supportDirectory: URL = AppIdentity.defaultSupportDirectory()) -> String? {
-        loadState(supportDirectory: supportDirectory).seeds[wxid]
-    }
-
-    @discardableResult
-    public static func saveSeed(_ seed: String, wxid: String, supportDirectory: URL = AppIdentity.defaultSupportDirectory()) -> Bool {
+    private static func writeState(_ state: StoredState, supportDirectory: URL) -> Bool {
         let fm = FileManager.default
         do {
             try fm.createDirectory(at: supportDirectory, withIntermediateDirectories: true)
-            var state = loadState(supportDirectory: supportDirectory)
-            state.seeds[wxid] = seed
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
             let data = try encoder.encode(state)
@@ -58,6 +51,27 @@ public enum SeedStore {
         } catch {
             return false
         }
+    }
+
+    public static func loadSeed(wxid: String, supportDirectory: URL = AppIdentity.defaultSupportDirectory()) -> String? {
+        loadState(supportDirectory: supportDirectory).seeds[wxid]
+    }
+
+    @discardableResult
+    public static func saveSeed(_ seed: String, wxid: String, supportDirectory: URL = AppIdentity.defaultSupportDirectory()) -> Bool {
+        var state = loadState(supportDirectory: supportDirectory)
+        state.seeds[wxid] = seed
+        return writeState(state, supportDirectory: supportDirectory)
+    }
+
+    /// Removes a stored seed for `wxid`. Used when a cached seed no longer
+    /// validates against the current sticker data so stale values never linger
+    /// in the persisted state. Returns true only if an entry was removed.
+    @discardableResult
+    public static func removeSeed(wxid: String, supportDirectory: URL = AppIdentity.defaultSupportDirectory()) -> Bool {
+        var state = loadState(supportDirectory: supportDirectory)
+        guard state.seeds.removeValue(forKey: wxid) != nil else { return false }
+        return writeState(state, supportDirectory: supportDirectory)
     }
 }
 
@@ -359,13 +373,16 @@ public enum SeedFinder {
 
     /// Resolves the UIN-derived seed for `account`.
     ///
-    /// Order:
-    /// 0. cached seed in app support directory (validated against sticker data)
+    /// Order (each fallback logs its rejection reason via `StickerLog.seed`):
+    /// 0. cached seed in app support directory (validated against sticker data;
+    ///    a cached seed that no longer validates is removed and re-discovered)
     /// 1. tiny kvcomm config.ini files (base64 or plain `last_uin=`)
     /// 2. isolateinfo.ini protobuf varint
     /// 3. kvcomm file names and CSV statistic rows
     /// 4. bounded scan of newest radium web cache files (`uin=`)
     /// 5. bounded small-file scan fallback (when `allowSlowScan`)
+    ///
+    /// A candidate is persisted only after it passes real sticker validation.
     public static func resolve(
         account: WeChatAccount,
         documentsDirectory: URL? = nil,
@@ -376,18 +393,24 @@ public enum SeedFinder {
         let probes = findSampleFiles(in: account, limit: 4)
         let validators = probes.compactMap { SeedValidator(wxid: account.wxid, probeURL: $0) }
         guard !validators.isEmpty else {
+            StickerLog.seed.error("no encrypted sticker probe available for \(account.wxid, privacy: .private)")
             return nil
         }
 
         // 0. Cached seed.
-        if let cached = SeedStore.loadSeed(wxid: account.wxid, supportDirectory: supportDirectory),
-           validate(seed: cached, with: validators) {
-            return SeedDiscoveryResult(
-                seed: cached,
-                wxid: account.wxid,
-                source: "cached",
-                elapsed: Date().timeIntervalSince(start)
-            )
+        if let cached = SeedStore.loadSeed(wxid: account.wxid, supportDirectory: supportDirectory) {
+            if validate(seed: cached, with: validators) {
+                StickerLog.seed.debug("cached seed validated for \(account.wxid, privacy: .private), probes=\(validators.count)")
+                return SeedDiscoveryResult(
+                    seed: cached,
+                    wxid: account.wxid,
+                    source: "cached",
+                    elapsed: Date().timeIntervalSince(start)
+                )
+            }
+            // Stale/invalid cached value: never keep it in persisted state.
+            let removed = SeedStore.removeSeed(wxid: account.wxid, supportDirectory: supportDirectory)
+            StickerLog.seed.notice("cached seed failed validation for \(account.wxid, privacy: .private); removed=\(removed), re-discovering")
         }
 
         let documentsRoot: URL = documentsDirectory
@@ -400,21 +423,30 @@ public enum SeedFinder {
 
         func accept(_ seed: String, source: String) -> SeedDiscoveryResult {
             SeedStore.saveSeed(seed, wxid: account.wxid, supportDirectory: supportDirectory)
+            let elapsed = Date().timeIntervalSince(start)
+            StickerLog.seed.info("seed discovered for \(account.wxid, privacy: .private) source=\(source, privacy: .public) in \(Int(elapsed * 1000)) ms")
             return SeedDiscoveryResult(
                 seed: seed,
                 wxid: account.wxid,
                 source: source,
-                elapsed: Date().timeIntervalSince(start)
+                elapsed: elapsed
             )
         }
 
         func tryCandidates(_ candidates: [String], source: String) -> SeedDiscoveryResult? {
+            var evaluated = 0
             for candidate in candidates {
                 guard isDecimalUIN(candidate), !tested.contains(candidate) else { continue }
                 tested.insert(candidate)
+                evaluated += 1
                 if validate(seed: candidate, with: validators) {
                     return accept(candidate, source: source)
                 }
+            }
+            if evaluated > 0 {
+                StickerLog.seed.debug("source \(source, privacy: .public): \(evaluated) candidate(s) rejected by validation")
+            } else {
+                StickerLog.seed.debug("source \(source, privacy: .public): no usable candidates; falling through")
             }
             return nil
         }
@@ -501,12 +533,19 @@ public enum SeedFinder {
         if let hit = scanRadiumWebCache(appData: appData, tested: &tested, validators: validators, accept: accept) {
             return hit
         }
+        StickerLog.seed.debug("source radium-cache: no valid seed found")
 
         // 5. Bounded small-file scan fallback.
-        if allowSlowScan, let hit = scanSmallFiles(appData: appData, tested: &tested, validators: validators, accept: accept) {
-            return hit
+        if allowSlowScan {
+            if let hit = scanSmallFiles(appData: appData, tested: &tested, validators: validators, accept: accept) {
+                return hit
+            }
+            StickerLog.seed.debug("source bounded-scan: no valid seed found")
+        } else {
+            StickerLog.seed.debug("source bounded-scan: skipped (allowSlowScan=false)")
         }
 
+        StickerLog.seed.error("seed discovery exhausted all sources for \(account.wxid, privacy: .private)")
         return nil
     }
 

@@ -19,7 +19,7 @@
   - 若近 3 天一个都没有，会显示“最近 3 天没有新表情”提示页和“查看更早的表情”按钮；
   - 只有用户实际翻到/看到的表情才会解密转码，旧表情未查看前零开销。
 - **自动解密与转码**：
-  - 自动发现微信当前账号与 UIN（seed），派生 `AES-128-CBC` 解密密钥并校验；
+  - 自动发现微信当前账号与 UIN（seed），派生 `AES-128-CBC` 解密密钥并校验；缓存 seed 验证失败会立即清除并重新发现；
   - `wxgf` 私有容器按官方布局解析：`header + atoms/alpha/color payload`，拼接每帧 color payload 得到干净 HEVC 流，经 stdin 交给 `ffmpeg`；
   - 按 header 宽高做 `format=rgb24,crop=W:H:0:0` 裁剪；静态 1 帧输出 PNG，多帧输出循环 GIF，并按 header 时长重写 GIF 延迟；
   - 非 `wxgf` 的 GIF / PNG / JPEG / WebP 原样解密使用。
@@ -114,13 +114,14 @@ open "dist/微信表情.app"
   `key = MD5("<uin><wxid>EMOTICON")` 的前 16 字节（`uin` 即账号 seed，十进制数字串）。
 - `wxid` 从账号目录名 `wxid_xxx_<4hex>` 去掉末尾 `_<4hex>` 得到。
 - 自动发现按成本由低到高，多来源候选都经过“解密已知密文校验”（先单块魔数，再整文件 PKCS#7 二次确认）：
-  1. 应用自己的缓存 `~/Library/Application Support/com.caffrey.WeChatStickers/state.json`（0600，按 wxid 存已验证 seed）；
+  1. 应用自己的缓存 `~/Library/Application Support/com.caffrey.WeChatStickers/state.json`（0600，按 wxid 存已验证 seed；若缓存的 seed 校验失败会被立即删除并重新发现，不保留无效值）；
   2. 30–100B 的 `app_data/ilink/kvcomm/config.ini`、`app_data/net/kvcomm/config.ini`、`app_data/radium/ilink/*/kvcomm/config.ini` 的 `last_uin=`（base64 或明文）；
   3. `app_data/radium/ilink/*/netbridge/isolateinfo.ini` 的 protobuf varint；
   4. kvcomm 文件名 / `key_reportnow_*.statistic` CSV 第 7 列；
   5. `radium/web` 最新小文件中的 `uin=` / `bind_wx_uin`（有界读取 300 个 / 20MB）；
   6. 小文件有界扫描兜底（约 1.6s 预算）。
 - 候选值和最终密钥不会写入日志或 UI；只读本地文件，**不联网、不上传**。兜底步骤（4/5）会有界读取 `radium` 下的配置/缓存小文件，仅在内存中匹配数字候选，不输出原文到日志或 UI；日常路径命中第 2 步后不会触碰这些缓存。
+- 每条发现路径都会把尝试结果与失败原因写入统一日志（`seed` 分类）；seed/UIN/wxid 以 `private` 级别记录，默认日志中会脱敏显示为 `<private>`。
 
 ### wxgf 容器
 
@@ -148,6 +149,7 @@ Sources/WeChatStickersCore/
   WeChatAccount.swift    微信账号目录发现与活跃账号选择
   StickerPasteboard.swift Finder 等价 file-url 拖拽载荷
   AppIdentity.swift      bundle id / 缓存与支持目录
+  Log.swift              分类统一日志（seed / library / render）
 
 Sources/WeChatStickersApp/
   main.swift             入口与 --smoke-test / --ui-selftest / --ui-snapshot
@@ -165,7 +167,7 @@ Sources/WeChatStickersApp/
   UISelfTest.swift       面板 UI 自测
   UISnapshot.swift       离屏渲染浅色/深色截图
 
-Tests/WeChatStickersCoreTests/  XCTest 单元测试（含合成 HEVC 转码、容器、GIF 延迟修补等）
+Tests/WeChatStickersCoreTests/  XCTest 单元测试（含合成 HEVC 转码、容器、GIF 延迟修补、缓存清理等）
 scripts/build_app.sh            Release 构建 + Info.plist + 图标 + 签名
 scripts/make_icon.swift         生成 AppIcon.iconset
 scripts/test.sh                 一键测试
@@ -180,19 +182,34 @@ scripts/test.sh                 一键测试
 - 清空缓存：`rm -rf ~/Library/Caches/com.caffrey.WeChatStickers`
 - 重置已缓存 seed：`rm ~/Library/Application\ Support/com.caffrey.WeChatStickers/state.json`
 
+### 诊断日志
+
+应用使用 macOS 统一日志（subsystem `com.caffrey.WeChatStickers`），按分类区分问题阶段：
+
+```bash
+log stream --predicate 'subsystem == "com.caffrey.WeChatStickers"' --level debug
+```
+
+- `seed`：seed 发现来源（`cached` / `kvcomm-config` / `isolateinfo` / `kvcomm-files` / `radium-cache` / `bounded-scan`）、缓存 seed 校验失败并清除、各 fallback 被拒候选数量与全部来源耗尽；
+- `library`：每次扫描的账号、cache/persist 文件数、最终表情数与失败原因（无账号 / 权限 / 无密钥 / 空数据）；
+- `render`：单个表情的缓存命中与渲染摘要（`debug`），失败时按阶段分类：`decrypt`（解密失败）、`sniff`（格式无法识别）、`wxgf-header`（容器头损坏）、`wxgf-container`（容器解析）、`ffmpeg`（转码）、`thumbnail`（缩略图）、`cache-io`（缓存读写）；
+- seed/UIN、wxid、文件路径以 `privacy: .private` 记录，默认输出为 `<private>`；表情 ID 只记录前 8 位。
+
 ## 测试
 
-- **单元测试**：`swift test`（53 个用例；其中 2 个扩展真实样本用例默认自动跳过，其余 51 个在默认运行中执行）覆盖：
+- **单元测试**：`swift test`（64 个用例；其中 2 个扩展真实样本用例默认自动跳过，其余 62 个在默认运行中执行）覆盖：
   - 密钥向量、AES 加解密/无填充前缀、格式魔数、wxgf header 解析；
   - wxgf 容器 v0/v2、变长时长、alpha/palette/atoms、grid/VVC 不支持与截断错误；
   - GIF 块遍历延迟修补（防止 LZW 数据里的假 GCE 被误改）；
   - 表情库去重（缓存多月份 + Persist 合并，取最新 mtime）、mtime 排序、忽略 `.thumb`/`.DS_Store`；
   - seed 发现全链路（config/isolateinfo/kvcomm/cache/缓存/错误候选回退）与解析函数；
+  - 校验失败的缓存 seed 会被清除（无论后续能否重新发现）；`SeedStore.removeSeed` 只删指定账号；
   - 渲染管线（PNG/JPEG/GIF 解密→缓存→缩略图→缓存命中）、错误密钥、异步合并回调主线程；
   - 用 `ffmpeg libx265` 动态生成合成 HEVC 并封装成 wxgf，验证静态→PNG、动态 3 帧→GIF 且延迟被正确改写；
   - 拖拽 pasteboard `public.file-url` 与系统合成旧格式；
   - 友好拖拽文件名硬链接（同 inode、内容一致、重复拖拽复用）；
   - 缓存键包含源变体指纹（同 ID 的旧/新编码变体不会互相复用旧缓存）；
+  - 缓存清理规则：按文件数/字节数从最旧删除、最近 2 分钟写入受保护、未超限不删、work/drag 超过 24 小时清理、Renderer 初始化时自动裁剪超限输出目录；
   - seed 发现对新月缓存里的损坏/半成品探测文件自动回退到下一个 probe；
   - 多账号活跃选择按表情文件 mtime（而非父目录 mtime）；
   - 近 3 天窗口计数（含边界、未来时间、不同窗口长度）。

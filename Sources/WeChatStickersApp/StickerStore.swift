@@ -91,8 +91,19 @@ final class StickerStore {
     }
 
     /// Refreshes sticker metadata only, reusing the existing renderer when the
-    /// key and cache are unchanged.
+    /// key and cache are unchanged. Logs the outcome for diagnostics.
     private func performReload() -> State {
+        let state = loadState()
+        switch state {
+        case .ready(let snapshot):
+            StickerLog.library.info("library ready account=\(snapshot.account.wxid, privacy: .private) cache=\(snapshot.cacheFileCount) persist=\(snapshot.persistFileCount) stickers=\(snapshot.stickers.count) seedSource=\(snapshot.seedSource, privacy: .public)")
+        case .failure(let failure):
+            StickerLog.library.error("library failed title=\(failure.title, privacy: .public) detail=\(failure.detail, privacy: .private)")
+        }
+        return state
+    }
+
+    private func loadState() -> State {
         let fm = FileManager.default
         let root = config.xwechatRoot
 

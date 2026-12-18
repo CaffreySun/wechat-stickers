@@ -121,7 +121,10 @@ public final class StickerRenderer {
 
     // MARK: - Cache pruning
 
-    private static func pruneDirectory(_ directory: URL, maxBytes: Int64, maxFiles: Int) {
+    /// Deletes the oldest files in `directory` until both limits are satisfied.
+    /// Files modified within the last 2 minutes are protected from pruning.
+    /// Internal (not public) so unit tests can exercise the rules directly.
+    static func pruneDirectory(_ directory: URL, maxBytes: Int64, maxFiles: Int) {
         let fm = FileManager.default
         guard let urls = try? fm.contentsOfDirectory(
             at: directory,
@@ -152,7 +155,8 @@ public final class StickerRenderer {
         }
     }
 
-    private static func pruneStaleWorkFiles(_ directory: URL, olderThan interval: TimeInterval) {
+    /// Deletes files in `directory` whose mtime is older than `interval`.
+    static func pruneStaleWorkFiles(_ directory: URL, olderThan interval: TimeInterval) {
         let fm = FileManager.default
         guard let urls = try? fm.contentsOfDirectory(
             at: directory,
@@ -282,6 +286,44 @@ public final class StickerRenderer {
     }
 
     private func process(sticker: Sticker, isCancelled: () -> Bool) throws -> RenderedSticker {
+        do {
+            return try processPipeline(sticker: sticker, isCancelled: isCancelled)
+        } catch {
+            Self.logFailure(error, sticker: sticker)
+            throw error
+        }
+    }
+
+    /// Categorized failure logging: distinguishes decryption, wxgf container,
+    /// media conversion (ffmpeg), thumbnail and cache IO failures so a missing
+    /// sticker can be diagnosed from the unified log.
+    private static func logFailure(_ error: Error, sticker: Sticker) {
+        let id = sticker.shortID
+        if let renderError = error as? StickerRenderError {
+            switch renderError {
+            case .cancelled:
+                StickerLog.render.debug("render cancelled id=\(id, privacy: .public)")
+            case .decryptionFailed:
+                StickerLog.render.error("render failed id=\(id, privacy: .public) stage=decrypt: \(renderError.localizedDescription, privacy: .public)")
+            case .unsupportedFormat:
+                StickerLog.render.error("render failed id=\(id, privacy: .public) stage=sniff: \(renderError.localizedDescription, privacy: .public)")
+            case .invalidWXGFHeader:
+                StickerLog.render.error("render failed id=\(id, privacy: .public) stage=wxgf-header: \(renderError.localizedDescription, privacy: .public)")
+            case .thumbnailFailed:
+                StickerLog.render.error("render failed id=\(id, privacy: .public) stage=thumbnail: \(renderError.localizedDescription, privacy: .public)")
+            case .ioFailed:
+                StickerLog.render.error("render failed id=\(id, privacy: .public) stage=cache-io: \(renderError.localizedDescription, privacy: .public)")
+            }
+        } else if let wxgfError = error as? WXGFError {
+            StickerLog.render.error("render failed id=\(id, privacy: .public) stage=wxgf-container: \(wxgfError.localizedDescription, privacy: .public)")
+        } else if let ffmpegError = error as? FFmpegError {
+            StickerLog.render.error("render failed id=\(id, privacy: .public) stage=ffmpeg: \(ffmpegError.localizedDescription, privacy: .public)")
+        } else {
+            StickerLog.render.error("render failed id=\(id, privacy: .public) stage=unknown: \(error.localizedDescription, privacy: .public)")
+        }
+    }
+
+    private func processPipeline(sticker: Sticker, isCancelled: () -> Bool) throws -> RenderedSticker {
         try ensureNotCancelled(isCancelled)
         let cacheKey = self.cacheKey(for: sticker)
 
@@ -302,6 +344,7 @@ public final class StickerRenderer {
 
         // 2. If both final file and thumbnail already exist, return quickly.
         if let resolved = try resolveFromCache(sticker: sticker, header: headerInfo) {
+            StickerLog.render.debug("render cache hit id=\(sticker.shortID, privacy: .public) format=\(headerInfo.format.rawValue, privacy: .public)")
             if !resolved.needsThumbnail {
                 return resolved.rendered
             }
@@ -374,6 +417,7 @@ public final class StickerRenderer {
 
         let dims = wxgfInfo.map { (max(0, $0.width), max(0, $0.height)) } ?? Self.imageDimensions(of: fileURL) ?? (0, 0)
         let frameCount = wxgfInfo.map { max(1, $0.frameCount) } ?? Self.imageFrameCount(of: fileURL)
+        StickerLog.render.debug("rendered id=\(sticker.shortID, privacy: .public) \(detected.rawValue, privacy: .public)->\(finalFormat.rawValue, privacy: .public) \(isAnimated ? "animated" : "static", privacy: .public) dims=\(dims.0)x\(dims.1) frames=\(frameCount)")
 
         return RenderedSticker(
             sticker: sticker,

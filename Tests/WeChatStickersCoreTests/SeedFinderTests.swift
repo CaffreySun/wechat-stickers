@@ -271,4 +271,50 @@ final class SeedFinderTests: XCTestCase {
         XCTAssertEqual(SeedStore.loadSeed(wxid: "wxid_b", supportDirectory: support), "222222")
         XCTAssertNil(SeedStore.loadSeed(wxid: "wxid_c", supportDirectory: support))
     }
+
+    func testSeedStoreRemoveSeed() {
+        let support = TestSupport.tempDirectory("wc-seed-store")
+        defer { try? FileManager.default.removeItem(at: support) }
+        XCTAssertTrue(SeedStore.saveSeed("111111", wxid: "wxid_a", supportDirectory: support))
+        XCTAssertTrue(SeedStore.saveSeed("222222", wxid: "wxid_b", supportDirectory: support))
+
+        XCTAssertTrue(SeedStore.removeSeed(wxid: "wxid_a", supportDirectory: support))
+        XCTAssertNil(SeedStore.loadSeed(wxid: "wxid_a", supportDirectory: support))
+        XCTAssertEqual(SeedStore.loadSeed(wxid: "wxid_b", supportDirectory: support), "222222")
+        XCTAssertFalse(SeedStore.removeSeed(wxid: "wxid_missing", supportDirectory: support))
+    }
+
+    func testResolveClearsStaleCachedSeedAndRediscovers() throws {
+        let fixture = try makeFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        try writeConfig(fixture, content: "[default]\nlast_uin=MTIzNDU2Nzg5\n")
+        let support = fixture.root.appendingPathComponent("support", isDirectory: true)
+        // A stale/wrong seed persisted earlier must not survive validation failure.
+        XCTAssertTrue(SeedStore.saveSeed("999999999", wxid: fixture.account.wxid, supportDirectory: support))
+
+        let result = try XCTUnwrap(SeedFinder.resolve(
+            account: fixture.account,
+            documentsDirectory: fixture.documents,
+            supportDirectory: support,
+            allowSlowScan: false
+        ))
+        XCTAssertEqual(result.seed, "123456789")
+        XCTAssertEqual(result.source, "kvcomm-config")
+        XCTAssertEqual(SeedStore.loadSeed(wxid: fixture.account.wxid, supportDirectory: support), "123456789")
+    }
+
+    func testResolveDropsInvalidCachedSeedWhenDiscoveryFindsNothing() throws {
+        let fixture = try makeFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        let support = fixture.root.appendingPathComponent("support", isDirectory: true)
+        XCTAssertTrue(SeedStore.saveSeed("999999999", wxid: fixture.account.wxid, supportDirectory: support))
+
+        XCTAssertNil(SeedFinder.resolve(
+            account: fixture.account,
+            documentsDirectory: fixture.documents,
+            supportDirectory: support,
+            allowSlowScan: false
+        ))
+        XCTAssertNil(SeedStore.loadSeed(wxid: fixture.account.wxid, supportDirectory: support))
+    }
 }
