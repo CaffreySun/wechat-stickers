@@ -219,14 +219,17 @@ public final class WXGFFConverter {
     /// multiple frames). Returns the actual output URL.
     public func convert(wxgfData: Data, info: WXGFInfo, outputURL: URL) throws -> WXGFConversionResult {
         guard !wxgfData.isEmpty else { throw FFmpegError.emptyInput }
-        guard let ffmpeg = ffmpegPath else { throw FFmpegError.notFound }
 
+        // Validate/parse the container before checking for ffmpeg so that
+        // malformed input is reported accurately even on machines without
+        // ffmpeg installed.
         let parsed: ParsedWXGF
         do {
             parsed = try WXGFContainer.parse(wxgfData)
         } catch {
             throw FFmpegError.invalidInput(error.localizedDescription)
         }
+        guard let ffmpeg = ffmpegPath else { throw FFmpegError.notFound }
         let header = parsed.header
         let fm = FileManager.default
         let baseOutput = outputURL.deletingPathExtension()
