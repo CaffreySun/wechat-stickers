@@ -24,6 +24,9 @@ final class StickerStore {
     struct Snapshot {
         let account: WeChatAccount
         let stickers: [Sticker]
+        /// Logical IDs present in `business/emoticon/Persist` (the persisted
+        /// sticker set shown in the "已保存" tab).
+        let persistedIDs: Set<String>
         let cacheFileCount: Int
         let persistFileCount: Int
         let renderer: StickerRenderer
@@ -96,7 +99,7 @@ final class StickerStore {
         let state = loadState()
         switch state {
         case .ready(let snapshot):
-            StickerLog.library.info("library ready account=\(snapshot.account.wxid, privacy: .private) cache=\(snapshot.cacheFileCount) persist=\(snapshot.persistFileCount) stickers=\(snapshot.stickers.count) seedSource=\(snapshot.seedSource, privacy: .public)")
+            StickerLog.library.info("library ready account=\(snapshot.account.wxid, privacy: .private) cache=\(snapshot.cacheFileCount) persist=\(snapshot.persistFileCount) persistedIDs=\(snapshot.persistedIDs.count) stickers=\(snapshot.stickers.count) seedSource=\(snapshot.seedSource, privacy: .public)")
         case .failure(let failure):
             StickerLog.library.error("library failed title=\(failure.title, privacy: .public) detail=\(failure.detail, privacy: .private)")
         }
@@ -146,6 +149,7 @@ final class StickerStore {
             let snapshot = Snapshot(
                 account: account,
                 stickers: scan.stickers,
+                persistedIDs: scan.persistedIDs,
                 cacheFileCount: scan.cacheFileCount,
                 persistFileCount: scan.persistFileCount,
                 renderer: renderer,

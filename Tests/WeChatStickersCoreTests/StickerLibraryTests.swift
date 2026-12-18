@@ -61,6 +61,11 @@ final class StickerLibraryTests: XCTestCase {
             persist.appendingPathComponent(idE).standardizedFileURL
         )
 
+        // The 已保存 tab is the merged list filtered to persisted IDs, keeping
+        // newest-first order.
+        let favorites = scan.stickers.filter { scan.persistedIDs.contains($0.id) }
+        XCTAssertEqual(favorites.map(\.id), [idB, idE])
+
         let stickerA = try XCTUnwrap(scan.stickers.first(where: { $0.id == idA }))
         XCTAssertEqual(stickerA.sourceURL.standardizedFileURL, decAURL.standardizedFileURL)
         XCTAssertEqual(stickerA.modifiedAt.timeIntervalSince1970, tNew.timeIntervalSince1970, accuracy: 0.01)

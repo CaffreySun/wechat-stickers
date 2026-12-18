@@ -1,6 +1,6 @@
 # 微信表情（WeChatStickers）
 
-一个原生、轻量的 macOS 状态栏小工具：点击状态栏图标，在图标下方弹出面板，展示微信里**最近收到 / 发过的新表情包**（最新的在最上面，重新使用的收藏表情也会回到顶部），图片可以直接拖动到其他应用，效果与在 Finder 里拖图片文件一致。
+一个原生、轻量的 macOS 状态栏小工具：点击状态栏图标，在图标下方弹出面板，展示微信里**最近收到 / 发过的新表情包**（最新的在最上面，重新使用的历史表情也会回到顶部），并提供“已保存”标签页列出本地长期保存的表情；图片可以直接拖动到其他应用，效果与在 Finder 里拖图片文件一致。
 
 > A lightweight native macOS menu bar utility: browse the stickers you recently received in WeChat 4.x and drag them into any app like files from Finder. Pure Swift + AppKit, no Electron / WebView.
 
@@ -9,11 +9,16 @@
 ## 功能
 
 - **状态栏图标**：点击弹出/收起面板，面板出现在图标下方并自动避开屏幕边缘；点击面板外部、按 `Esc` 或切到其他应用时自动收起。
-- **最近表情（最新在前）**：读取微信 `cache/YYYY-MM/Emoticon` 中的最近表情，并合并 `business/emoticon/Persist` 中的收藏表情：
+- **两个标签页**：页头分段控件切换「最近」与「已保存」：
+  - **最近**：见下条，默认只展示近 3 天的新表情，可继续往前翻看历史；
+  - **已保存**：列出微信本地长期保存的全部表情（`business/emoticon/Persist`：收藏表情、已添加的表情包、表情搜索缓存等），按最近使用时间倒序，不设 3 天窗口；一次性创建全部 tile，但只有可见区域才会解密转码，滚动时懒加载；没有持久表情时显示“还没有已保存的表情”提示页；
+  - 为什么叫“已保存”而不是“收藏”：微信把收藏、表情包、搜索缓存都混存在同一目录，区分信息只在加密的 `emoticon.db` 里，本工具不读取该库，所以无法单独列出“收藏”；
+  - 两个标签各自保留浏览深度（「最近」翻到哪一页，切回后仍保持）；同一表情在两个标签间共享渲染缓存与拖拽行为。
+- **最近表情（最新在前）**：读取微信 `cache/YYYY-MM/Emoticon` 中的最近表情，并合并 `business/emoticon/Persist` 中持久保存的表情（收藏、表情包、搜索缓存等）：
   - 同一逻辑 ID 在多个月份缓存或 Persist 中重复时按最新修改时间（含亚秒）保留最新一份；
-  - 收藏表情重新发送/使用时微信会更新文件 mtime，因此会像新收到的表情一样排到最前面；不会因为“已收藏”被隐藏；
+  - 已保存的表情重新发送/使用时微信会更新文件 mtime，因此会像新收到的表情一样排到最前面；不会因为“已收藏/已保存”被隐藏；
   - 跳过 `.thumb` 与 `.DS_Store`，按 mtime 降序、同时间按 ID 升序。
-- **默认只看近 3 天（省资源）**：面板默认只展示最近 3 天内收到的表情（例如近 3 天 108 个、总共 1308 个时，默认只加载并渲染这 108 个），不会为历史表情解密转码或占用磁盘。页头显示“近 3 天 N 个 · 共 M 个”：
+- **默认只看近 3 天（省资源）**：「最近」标签默认只展示最近 3 天内收到的表情（例如近 3 天 108 个、总共 1308 个时，默认只加载并渲染这 108 个），不会为历史表情解密转码或占用磁盘。页头显示“近 3 天 N 个 · 共 M 个”：
   - 近 3 天超过 60 个时，底部按钮显示“显示更多（剩 X）”，每次多加载 60 个；
   - 近 3 天加载完后，按钮变为“加载更早（剩 Y）”，每次再往前翻 60 个，可一直翻到全部历史；
   - 若近 3 天一个都没有，会显示“最近 3 天没有新表情”提示页和“查看更早的表情”按钮；
@@ -96,9 +101,9 @@ open "dist/微信表情.app"
 
 ### 表情存储位置（只读）
 
-- 最近缓存：`.../xwechat_files/<wxid>_<4hex>/cache/YYYY-MM/Emoticon/<xx>/<id>`
-- 收藏/保存：`.../business/emoticon/Persist/<xx>/<id>`（同样纳入列表；与缓存同 ID 时按最新 mtime 去重，mtime 相同优先取缓存副本）
-- 忽略：`.thumb` 缩略图、`.DS_Store`、`PersistStore` 旧版拼接容器（24 张/文件，2025 年的旧数据）。
+- 最近缓存：`.../xwechat_files/<wxid>_<4hex>/cache/YYYY-MM/Emoticon/<xx>/<id>`（进入「最近」标签）
+- 持久保存：`.../business/emoticon/Persist/<xx>/<id>`（微信把收藏表情、已添加的表情包、表情搜索缓存等都放在这里，不只收藏；进入「最近」与「已保存」两个标签；与缓存同 ID 时按最新 mtime 去重，mtime 相同优先取缓存副本）
+- 忽略：`.thumb` 缩略图、`.DS_Store`、`PersistStore` 旧版表情包容器（每个文件由多张表情按图片魔数拼接而成，2025 年的旧数据）。
 
 ### 近期窗口机制
 
@@ -107,6 +112,12 @@ open "dist/微信表情.app"
 - “显示更多”先在 `recentCount` 内扩到最多 120、180…；达到 `recentCount` 后按钮改为“加载更早”，再把 `displayedLimit` 每次 +60 扩展进历史区间；一旦进入历史区间即标记 `olderUnlocked`，刷新时保留已展开的浏览深度；
 - 页头副标题在未解锁历史时显示“近 3 天 N 个 · 共 M 个”，解锁后显示“共 M 个 · 最新在前”；
 - 近 3 天为空但存在历史表情时，显示提示页与“查看更早的表情”按钮，点击后从第 1 个历史表情开始加载；不提前渲染任何历史表情。
+
+### 已保存标签页
+
+- 数据源：`business/emoticon/Persist` 中的全部表情（按 ID 去重、mtime 倒序）；与「最近」共用同一份合并后的 `Sticker` 列表，仅按 `persistedIDs` 过滤，因此同一 ID 在两个标签中的渲染缓存、拖拽文件直接复用；
+- 不做 3 天窗口与分页：一次性创建全部 tile，只有可见区域（含上下各一行 overscan）才会请求解密/转码；副标题显示“共 N 个 · 最近使用在前”；
+- 注意：`Persist` 同时包含收藏表情、已添加的表情包与在微信表情搜索里浏览时落盘的结果，文件本身没有任何标记（格式、mtime、目录分片都一样）。微信只把区分信息写在加密的 `emoticon.db`（`kFavEmoticonOrderTable` 为收藏及顺序、`kNonStoreEmoticonTable` 为非商店表情、`kStoreEmoticonFilesTable` 为表情包），本工具不解析该库，因此该标签展示的是全部持久表情，数量会多于微信里“收藏”的实际数量，名称也据此定为“已保存”而非“收藏”。
 
 ### 解密密钥
 
@@ -156,7 +167,7 @@ Sources/WeChatStickersApp/
   AppDelegate.swift      NSApplication 生命周期（LSUIElement）
   StatusBarController.swift 状态栏图标、右键菜单
   StickerPanel.swift     悬浮面板 + 定位 + 外部点击/Esc 收起 + 全局/局部事件监听
-  StickerPanelViewController.swift 头部（刷新/设置/副标题）、网格滚动、近期窗口与“加载更早”、状态页、设置菜单、FSEvents 刷新
+  StickerPanelViewController.swift 头部（最近/已保存 tabs、刷新/设置/副标题）、网格滚动、近期窗口与“加载更早”、已保存列表、状态页、设置菜单、FSEvents 刷新
   StickerGridView.swift  4 列网格布局（纯 NSView）
   StickerTileView.swift  单元格：缩略图、悬停动图、拖拽源、右键菜单
   DirectoryWatcher.swift FSEvents 防抖监听
@@ -201,7 +212,7 @@ log stream --predicate 'subsystem == "com.caffrey.WeChatStickers"' --level debug
   - 密钥向量、AES 加解密/无填充前缀、格式魔数、wxgf header 解析；
   - wxgf 容器 v0/v2、变长时长、alpha/palette/atoms、grid/VVC 不支持与截断错误；
   - GIF 块遍历延迟修补（防止 LZW 数据里的假 GCE 被误改）；
-  - 表情库去重（缓存多月份 + Persist 合并，取最新 mtime）、mtime 排序、忽略 `.thumb`/`.DS_Store`；
+  - 表情库去重（缓存多月份 + Persist 合并，取最新 mtime）、mtime 排序、忽略 `.thumb`/`.DS_Store`；已保存标签过滤 `persistedIDs` 后的列表顺序；
   - seed 发现全链路（config/isolateinfo/kvcomm/cache/缓存/错误候选回退）与解析函数；
   - 校验失败的缓存 seed 会被清除（无论后续能否重新发现）；`SeedStore.removeSeed` 只删指定账号；
   - 渲染管线（PNG/JPEG/GIF 解密→缓存→缩略图→缓存命中）、错误密钥、异步合并回调主线程；
@@ -216,8 +227,8 @@ log stream --predicate 'subsystem == "com.caffrey.WeChatStickers"' --level debug
 - **扩展真实样本测试**（可选）：`WECHAT_STICKERS_EXTENDED_TESTS=1 swift test --filter ExtendedRealDataTests`
   - 解析 1118 个真实解密 wxgf（23869 帧）全部成功；
   - 转换 10 个参考/边界样本（244×250、559×640、364×371 变长、299×300、179 帧等）全部尺寸/帧数/延迟正确。
-- **冒烟测试**：`.build/debug/WeChatStickers --smoke-test`（65 项检查）读取本机真实微信数据，验证扫描、seed 从零发现（约 3–6ms）、缓存命中、6 种真实格式渲染、GIF 帧数/延迟、pasteboard。
-- **UI 自测**：`.build/debug/WeChatStickers --ui-selftest`（59 项检查）验证：默认只加载近 3 天表情、先在近期窗口内“显示更多”再“加载更早”、页头副标题切换、悬停底部信息、友好拖拽文件名与粘贴板、滚动懒加载渲染、设置菜单两项与开机启动勾选状态同步、关于窗口显示/关闭；并用合成的 10 天前加密表情验证“近 3 天没有新表情”空态页与“查看更早的表情”流程。
+- **冒烟测试**：`.build/debug/WeChatStickers --smoke-test`（60+ 项检查，随抽样到的表情格式略有增减）读取本机真实微信数据，验证扫描、已保存标签列表与 persistedIDs 一致、seed 从零发现（约 3–6ms）、缓存命中、多种真实格式渲染、GIF 帧数/延迟、pasteboard。
+- **UI 自测**：`.build/debug/WeChatStickers --ui-selftest`（92 项检查）验证：默认只加载近 3 天表情、先在近期窗口内“显示更多”再“加载更早”、页头副标题切换、悬停底部信息、友好拖拽文件名与粘贴板、滚动懒加载渲染、最近/已保存标签切换与状态保留、已保存标签全量列表与空态页、设置菜单两项与开机启动勾选状态同步、关于窗口显示/关闭；并用合成的 10 天前加密表情验证“近 3 天没有新表情”空态页与“查看更早的表情”流程，用合成的持久表情验证已保存标签只展示 Persist 表情。
 - **真实窗口定位验证**：`--open-panel` 启动后直接弹出真实悬浮面板；在 macOS 26 上状态栏按钮的 `window.frame` 是离屏代理坐标，因此面板横向锚定打开时的鼠标位置，纵向贴合所在屏幕 `visibleFrame.maxY`（菜单栏下沿），多显示器下同样正确。设置菜单的弹出位置按齿轮按钮 rect 计算顶部锚点（右对齐、位于页头下方），并已用真实窗口坐标验证；开机启动功能已用打包后的 `.app` 实测注册→启用→注销→关闭成功。`--ui-snapshot` 可在无权限/空数据/目录缺失下输出状态页截图。
 - **离屏截图**：`--ui-snapshot` 可验证浅色/深色/无权限/空数据/目录缺失等状态页排版。
 
@@ -229,7 +240,8 @@ log stream --predicate 'subsystem == "com.caffrey.WeChatStickers"' --level debug
 - 跨应用拖放已通过 `public.file-url` 与系统合成 `NSFilenamesPboardType` 自动化验证；不同目标应用（微信聊天窗口、浏览器、编辑器等）的落点行为建议实机各试一次。
 - 悬停动图播放只对较小文件启用（文件 ≤3MB 且估算解码像素 ≤1600 万），更大或更长的动图悬停时保持静态首帧缩略图，仍可正常拖拽。
 - 微信未来升级若改变 wxgf 容器或加密方式，可能出现“加载失败”占位；可在核心层更新解析逻辑。
-- 读取缓存与 `Persist` 中全部表情（按最新 mtime 合并排序）；`PersistStore` 旧版拼接容器仍在忽略范围内。
+- 读取缓存与 `Persist` 中全部持久保存的表情（按最新 mtime 合并排序）；`PersistStore` 旧版表情包容器仍在忽略范围内。
+- 「已保存」标签展示的是 `Persist` 全集（收藏表情、已添加的表情包、表情搜索缓存混在一起）：`Persist` 里的文件是微信全部长期保存的表情，区分只存在加密的 `emoticon.db`（`kFavEmoticonOrderTable` 为收藏及顺序，`kNonStoreEmoticonTable` 为非商店表情，`kStoreEmoticonFilesTable` 为表情包）中；该库每个文件有独立随机密钥且只存在微信进程内存里（本机 SIP 开启时无法读取），本工具不解析该库，因此无法只列出“收藏”或精确统计收藏数量（「最近」标签同样包含这些持久表情）。
 - 多账号：自动挑最近活跃的账号，并使用候选 seed 与解密校验配对；缓存按 wxid 存储。
 - TCC 弹窗只会在独立 `.app` 读取微信容器时出现；从终端运行的可执行文件可能继承终端的权限，与正式 `.app` 的首次弹窗表现不同。
 - 苹果芯片原生（arm64）；兼容 macOS 13+（本机为 macOS 26）。

@@ -80,9 +80,10 @@ public enum StickerLibraryError: Error, LocalizedError, Equatable {
 
 public struct StickerScanResult: Equatable, Sendable {
     /// All unique stickers found in `cache/*/Emoticon` and
-    /// `business/emoticon/Persist` (including re-used favourites). For each
-    /// logical ID the occurrence with the newest modification date wins.
-    /// Sorted newest first; ties broken by ID ascending.
+    /// `business/emoticon/Persist` (persisted stickers: favourites, added
+    /// sticker packs, ...). For each logical ID the occurrence with the
+    /// newest modification date wins. Sorted newest first; ties broken by ID
+    /// ascending.
     public let stickers: [Sticker]
     /// Number of encrypted files found in `cache/*/Emoticon` (excluding .thumb).
     public let cacheFileCount: Int
@@ -102,9 +103,11 @@ public struct StickerScanResult: Equatable, Sendable {
 /// Scans WeChat's encrypted emoticon storage and builds the sticker list:
 ///
 /// - `cache/YYYY-MM/Emoticon/<xx>/<id>` holds recently received/used stickers.
-/// - `business/emoticon/Persist/<xx>/<id>` holds saved/favourited stickers.
-///   Favourites are included too: WeChat touches/copies a favourite when it is
-///   sent again, so its mtime reflects the latest use and must not be hidden.
+/// - `business/emoticon/Persist/<xx>/<id>` holds persisted stickers (WeChat
+///   stores both favourites and added sticker packs here; which is which is
+///   only recorded in the encrypted `emoticon.db`). They are included too:
+///   WeChat touches/copies a persisted sticker when it is sent again, so its
+///   mtime reflects the latest use and must not be hidden.
 /// - `.thumb` files are encrypted thumbnails and are ignored.
 ///
 /// Multiple occurrences of the same logical ID (across cache months and/or
@@ -176,7 +179,7 @@ public enum StickerLibrary {
             }
         }
 
-        // 1. Persisted/favourited stickers, merging duplicates by newest mtime.
+        // 1. Persisted stickers (favourites + added packs), merging duplicates by newest mtime.
         var persistedIDs = Set<String>()
         var persistFileCount = 0
         var persistentEntries: [String: Entry] = [:]
@@ -212,9 +215,10 @@ public enum StickerLibrary {
             }
         }
 
-        // 3. Merge Persist copies: a favourite that was re-sent/used again has
-        // a fresh mtime and must show up at the top just like a cached sticker.
-        // On equal mtimes keep the cache copy (source of recently used stickers).
+        // 3. Merge Persist copies: a persisted sticker that was re-sent/used
+        // again has a fresh mtime and must show up at the top just like a
+        // cached sticker. On equal mtimes keep the cache copy (source of
+        // recently used stickers).
         for (id, persistEntry) in persistentEntries {
             if let existing = entries[id] {
                 if persistEntry.modifiedAt > existing.modifiedAt {

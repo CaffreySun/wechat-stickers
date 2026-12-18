@@ -184,6 +184,55 @@ enum UISelfTest {
             print("  [SKIP] scroll-lazy-render test (not enough tiles)")
         }
 
+        // Tabs: header segmented control, 已保存 (persisted) list and switching.
+        check(viewController.debugTabLabels == ["最近", "已保存"], "header shows 最近/已保存 tabs", detail: viewController.debugTabLabels.joined(separator: "/"))
+        check(viewController.debugTabIndex == 0, "recent tab selected initially")
+        let recentStatsBeforeSwitch = viewController.debugSnapshotStats()
+        let switchStart = Date()
+        viewController.debugClickTabSegment(1)
+        let switchElapsed = Date().timeIntervalSince(switchStart)
+        let favAfterSwitch = viewController.debugSnapshotStats()
+        print("  [INFO] favorites tab switch took \(String(format: "%.1f", switchElapsed * 1000)) ms, favorites=\(favAfterSwitch.favoritesCount)")
+        check(favAfterSwitch.isFavoritesTab, "favorites tab selected")
+        let favoritesCount = favAfterSwitch.favoritesCount
+        if favoritesCount > 0 {
+            check(favAfterSwitch.contentVisible, "favorites tab shows grid content")
+            check(favAfterSwitch.totalStickers == favoritesCount, "favorites tab lists every persisted sticker", detail: "total=\(favAfterSwitch.totalStickers) favorites=\(favoritesCount)")
+            check(viewController.debugTileCount == favoritesCount, "favorites tab materializes all persisted tiles", detail: "tiles=\(viewController.debugTileCount)")
+            check(favAfterSwitch.subtitle.contains("共 \(favoritesCount) 个"), "favorites subtitle shows persisted count", detail: favAfterSwitch.subtitle)
+            check(viewController.debugLoadMoreHidden, "favorites tab has no load-more button")
+            let favLoaded = waitUntil(25) {
+                let s = viewController.debugSnapshotStats()
+                return s.loadingTiles == 0 && s.readyTiles >= 4
+            }
+            let favStats = viewController.debugSnapshotStats()
+            check(favLoaded, "favorites visible tiles rendered", detail: "ready=\(favStats.readyTiles) loading=\(favStats.loadingTiles) failed=\(favStats.failedTiles)")
+            check(favStats.failedTiles == 0, "no failed tiles in favorites tab")
+            viewController.debugSimulateHover(0, hovered: true)
+            let favHover = viewController.debugFooterText
+            check(favHover.contains("·") && !favHover.contains("加载失败"), "favorites hover footer shows sticker info", detail: favHover)
+            viewController.debugSimulateHover(0, hovered: false)
+            if let dragInfo = viewController.debugDragInfoForFirstReadyTile() {
+                check(dragInfo.dragURL.lastPathComponent.hasPrefix("微信表情_"), "favorites tile provides friendly drag file", detail: dragInfo.dragURL.lastPathComponent)
+            } else {
+                check(false, "favorites first visible tile is ready for drag info")
+            }
+        } else {
+            check(!favAfterSwitch.contentVisible, "favorites empty overlay hides grid")
+            check(favAfterSwitch.statusTitle == "还没有已保存的表情", "favorites empty overlay title", detail: favAfterSwitch.statusTitle)
+        }
+        viewController.debugSelectTab(favorites: false)
+        let recentBackStats = viewController.debugSnapshotStats()
+        check(!recentBackStats.isFavoritesTab, "recent tab selected after switching back")
+        check(recentBackStats.displayedLimit == recentStatsBeforeSwitch.displayedLimit, "recent pagination preserved across tab switch", detail: "\(recentBackStats.displayedLimit) vs \(recentStatsBeforeSwitch.displayedLimit)")
+        check(recentBackStats.olderUnlocked == recentStatsBeforeSwitch.olderUnlocked, "recent older-unlocked state preserved across tab switch")
+        let backLoaded = waitUntil(15) {
+            let s = viewController.debugSnapshotStats()
+            return s.contentVisible && s.loadingTiles == 0 && s.readyTiles >= 4
+        }
+        check(backLoaded, "recent tiles settle after switching back")
+        check(viewController.debugTileCount == recentStatsBeforeSwitch.displayedLimit, "recent tile count restored after switching back", detail: "tiles=\(viewController.debugTileCount)")
+
         // Settings menu structure + launch-at-login state binding.
         let settingsMenu = viewController.debugMakeSettingsMenu()
         check(settingsMenu.items.count == 2, "settings menu has two items", detail: "count=\(settingsMenu.items.count)")
@@ -218,6 +267,8 @@ enum UISelfTest {
 
         // Recent-empty flow with a synthetic 10-day-old sticker fixture.
         testRecentEmptyFlow(check: check, pump: pump, waitUntil: waitUntil)
+        // Favorites tab with a synthetic persisted sticker fixture.
+        testFavoritesTabFlow(check: check, pump: pump, waitUntil: waitUntil)
 
         print("\n== Result: \(checks - failures)/\(checks) checks passed ==")
         return failures == 0 ? 0 : 1
@@ -323,10 +374,151 @@ enum UISelfTest {
             check(revealedStats.displayedLimit == 1 && vc.debugTileCount == 1, "revealed older tile count", detail: "displayed=\(revealedStats.displayedLimit) tiles=\(vc.debugTileCount)")
             check(revealedStats.subtitle.contains("共 1 个"), "subtitle switches to total after reveal", detail: revealedStats.subtitle)
 
+            // Favorites tab is empty for this cache-only fixture.
+            vc.debugSelectTab(favorites: true)
+            pump(0.2)
+            let favEmptyStats = vc.debugSnapshotStats()
+            check(favEmptyStats.isFavoritesTab, "favorites tab can be selected")
+            check(!favEmptyStats.contentVisible, "favorites empty overlay hides grid")
+            check(favEmptyStats.statusTitle == "还没有已保存的表情", "favorites empty overlay title", detail: favEmptyStats.statusTitle)
+            check(favEmptyStats.totalStickers == 0 && vc.debugTileCount == 0, "favorites tab has no tiles when Persist is empty", detail: "tiles=\(vc.debugTileCount)")
+            vc.debugSelectTab(favorites: false)
+            let backVisible = waitUntil(10) {
+                let s = vc.debugSnapshotStats()
+                return s.contentVisible && s.loadingTiles == 0 && s.readyTiles >= 1
+            }
+            let backStats = vc.debugSnapshotStats()
+            check(backVisible && !backStats.isFavoritesTab, "recent tab restored after leaving empty favorites")
+            check(vc.debugTileCount == 1, "recent tile restored after tab switch", detail: "tiles=\(vc.debugTileCount)")
+
             window.orderOut(nil)
             vc.panelDidHide()
         } catch {
             check(false, "recent-empty fixture setup", detail: error.localizedDescription)
+        }
+    }
+
+    /// Builds a synthetic account with one old cache sticker plus one newer
+    /// persisted (Persist) sticker, then verifies the 已保存 tab lists only the
+    /// persisted sticker while 最近 keeps both.
+    private static func testFavoritesTabFlow(
+        check checkRaw: (Bool, String, String) -> Void,
+        pump: (TimeInterval) -> Void,
+        waitUntil: (TimeInterval, () -> Bool) -> Bool
+    ) {
+        func check(_ condition: Bool, _ name: String, detail: String = "") {
+            checkRaw(condition, name, detail)
+        }
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("wechat-stickers-uifav-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: root) }
+        do {
+            let docs = root.appendingPathComponent("Documents", isDirectory: true)
+            let wxid = "wxid_uifav"
+            let accountDir = docs.appendingPathComponent("xwechat_files/\(wxid)_1234", isDirectory: true)
+            let key = WeChatCrypto.emoticonKey(seed: "123456789", wxid: wxid)
+
+            func makePNG(color: NSColor) -> Data? {
+                let rep = NSBitmapImageRep(
+                    bitmapDataPlanes: nil, pixelsWide: 40, pixelsHigh: 40,
+                    bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                    colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0
+                )
+                guard let bitmap = rep else { return nil }
+                NSGraphicsContext.saveGraphicsState()
+                if let ctx = NSGraphicsContext(bitmapImageRep: bitmap) {
+                    NSGraphicsContext.current = ctx
+                    color.setFill()
+                    NSRect(x: 0, y: 0, width: 40, height: 40).fill()
+                }
+                NSGraphicsContext.restoreGraphicsState()
+                return bitmap.representation(using: .png, properties: [:]) 
+            }
+
+            guard let cachePNG = makePNG(color: .systemOrange), let persistPNG = makePNG(color: .systemBlue) else {
+                check(false, "favorites fixture png")
+                return
+            }
+            guard let cacheEncrypted = WeChatCrypto.aes128CBCEncrypt(cachePNG, key: key),
+                  let persistEncrypted = WeChatCrypto.aes128CBCEncrypt(persistPNG, key: key) else {
+                check(false, "favorites fixture encrypt")
+                return
+            }
+
+            let cacheID = WeChatCrypto.md5Hex(cachePNG)
+            let persistID = WeChatCrypto.md5Hex(persistPNG)
+            let cacheURL = accountDir.appendingPathComponent("cache/2025-01/Emoticon/ab/\(cacheID)")
+            let persistURL = accountDir.appendingPathComponent("business/emoticon/Persist/cd/\(persistID)")
+            try fm.createDirectory(at: cacheURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try fm.createDirectory(at: persistURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try cacheEncrypted.write(to: cacheURL)
+            try persistEncrypted.write(to: persistURL)
+            // Old cache sticker (10 days ago) and a persisted sticker modified now.
+            let oldDate = Date().addingTimeInterval(-10 * 24 * 60 * 60)
+            try fm.setAttributes([.modificationDate: oldDate], ofItemAtPath: cacheURL.path)
+
+            let configURL = docs.appendingPathComponent("app_data/ilink/kvcomm/config.ini")
+            try fm.createDirectory(at: configURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            let encodedUIN = Data("123456789".utf8).base64EncodedString()
+            try Data("[default]\nlast_uin=\(encodedUIN)\n".utf8).write(to: configURL)
+
+            let config = StickerStoreConfig(
+                xwechatRoot: docs.appendingPathComponent("xwechat_files", isDirectory: true),
+                supportDirectory: root.appendingPathComponent("support", isDirectory: true),
+                cacheDirectory: root.appendingPathComponent("cache", isDirectory: true),
+                allowSlowScan: false
+            )
+            let vc = StickerPanelViewController(store: StickerStore(config: config))
+            let window = NSWindow(
+                contentRect: NSRect(origin: .zero, size: StickerPanelController.panelSize),
+                styleMask: [.borderless],
+                backing: .buffered,
+                defer: false
+            )
+            window.isReleasedWhenClosed = false
+            window.backgroundColor = .windowBackgroundColor
+            window.contentViewController = vc
+            window.orderFrontRegardless()
+            vc.panelWillShow()
+
+            let loaded = waitUntil(15) {
+                let s = vc.debugSnapshotStats()
+                return s.contentVisible && s.loadingTiles == 0 && s.readyTiles >= 1
+            }
+            let recentStats = vc.debugSnapshotStats()
+            check(loaded, "favorites fixture loaded", detail: "ready=\(recentStats.readyTiles) total=\(recentStats.totalStickers) recent=\(recentStats.recentCount)")
+            check(recentStats.totalStickers == 2 && recentStats.recentCount == 1, "recent tab merges cache and persisted stickers", detail: "total=\(recentStats.totalStickers) recent=\(recentStats.recentCount)")
+            check(recentStats.favoritesCount == 1, "favorites count reflects persisted stickers only", detail: "favorites=\(recentStats.favoritesCount)")
+
+            vc.debugSelectTab(favorites: true)
+            let favLoaded = waitUntil(15) {
+                let s = vc.debugSnapshotStats()
+                return s.contentVisible && s.loadingTiles == 0 && s.readyTiles >= 1
+            }
+            let favStats = vc.debugSnapshotStats()
+            check(favLoaded, "favorites tab renders persisted sticker", detail: "ready=\(favStats.readyTiles) loading=\(favStats.loadingTiles) failed=\(favStats.failedTiles)")
+            check(favStats.totalStickers == 1 && vc.debugTileCount == 1, "favorites tab shows only the persisted sticker", detail: "total=\(favStats.totalStickers) tiles=\(vc.debugTileCount)")
+            check(favStats.subtitle == "共 1 个 · 最近使用在前", "favorites subtitle format", detail: favStats.subtitle)
+            check(vc.debugLoadMoreHidden, "favorites tab hides load-more when all tiles shown")
+            if let dragInfo = vc.debugDragInfoForFirstReadyTile() {
+                check(dragInfo.sticker.id == persistID, "favorites tile shows persisted sticker id", detail: dragInfo.sticker.shortID)
+                check(dragInfo.dragURL.lastPathComponent.hasPrefix("微信表情_"), "favorites drag file has friendly name", detail: dragInfo.dragURL.lastPathComponent)
+            } else {
+                check(false, "favorites tile ready for drag info")
+            }
+
+            vc.debugSelectTab(favorites: false)
+            let backLoaded = waitUntil(15) {
+                let s = vc.debugSnapshotStats()
+                return s.contentVisible && s.loadingTiles == 0 && s.readyTiles >= 1
+            }
+            let backStats = vc.debugSnapshotStats()
+            check(backLoaded && !backStats.isFavoritesTab && backStats.totalStickers == 2, "recent tab restored after favorites", detail: "total=\(backStats.totalStickers)")
+
+            window.orderOut(nil)
+            vc.panelDidHide()
+        } catch {
+            check(false, "favorites fixture setup", detail: error.localizedDescription)
         }
     }
 }

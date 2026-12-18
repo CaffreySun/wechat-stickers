@@ -18,6 +18,19 @@ final class PanelContainerView: NSView {
 /// square; `PanelContainerView` clips it to rounded corners.
 final class PanelBackgroundView: NSVisualEffectView {}
 
+/// Tabs shown in the panel header.
+/// - `.recent`: merged cache + persisted stickers with the 3-day window and
+///   pagination ("最近").
+/// - `.favorites`: every persisted sticker from `business/emoticon/Persist`,
+///   ordered by most recent use ("已保存"). WeChat stores saved favourites,
+///   added sticker packs and browsed search results together in `Persist`;
+///   only the encrypted `emoticon.db` can tell them apart, so the tab is named
+///   "已保存" rather than "收藏".
+enum StickerPanelTab: Int {
+    case recent = 0
+    case favorites = 1
+}
+
 /// Content view controller of the status-bar popover: header, sticker grid and
 /// footer status bar, plus loading / permission / empty overlays.
 final class StickerPanelViewController: NSViewController, StickerTileViewDelegate {
@@ -29,16 +42,67 @@ final class StickerPanelViewController: NSViewController, StickerTileViewDelegat
     private static let pageSize = 60
     private static let recentWindowDays: Int = max(1, Int((StickerRecency.defaultWindow / (24 * 60 * 60)).rounded()))
 
-    private var stickers: [Sticker] = []
-    private var stickersByID: [String: Int] = [:]
-    /// Number of leading stickers in `stickers` modified within the recent
-    /// window (default 3 days). Only these are shown initially.
-    private var recentCount = 0
-    /// Whether the user asked to browse stickers older than the recent window.
-    private var olderUnlocked = false
-    /// Number of tiles currently materialized in the grid.
-    private var displayedLimit = 0
-    private var isShowingRecentEmptyOverlay = false
+    /// Per-tab browsing state so switching tabs preserves pagination depth.
+    private struct TabState {
+        var stickers: [Sticker] = []
+        var stickersByID: [String: Int] = [:]
+        /// Recent tab: number of leading stickers inside the recency window.
+        /// Favorites tab: equals `stickers.count` (no recency window).
+        var recentCount = 0
+        /// Recent tab only: whether older stickers beyond the window are unlocked.
+        var olderUnlocked = false
+        /// Number of tiles currently materialized in the grid.
+        var displayedLimit = 0
+        var isShowingRecentEmptyOverlay = false
+    }
+
+    private var currentTab: StickerPanelTab = .recent
+    private var recentState = TabState()
+    private var favoritesState = TabState()
+    /// Logical IDs present in `business/emoticon/Persist`.
+    private var persistedIDs: Set<String> = []
+
+    private var activeState: TabState {
+        get { currentTab == .recent ? recentState : favoritesState }
+        set {
+            if currentTab == .recent {
+                recentState = newValue
+            } else {
+                favoritesState = newValue
+            }
+        }
+    }
+
+    private var stickers: [Sticker] {
+        get { activeState.stickers }
+        set { activeState.stickers = newValue }
+    }
+
+    private var stickersByID: [String: Int] {
+        get { activeState.stickersByID }
+        set { activeState.stickersByID = newValue }
+    }
+
+    private var recentCount: Int {
+        get { activeState.recentCount }
+        set { activeState.recentCount = newValue }
+    }
+
+    private var olderUnlocked: Bool {
+        get { activeState.olderUnlocked }
+        set { activeState.olderUnlocked = newValue }
+    }
+
+    private var displayedLimit: Int {
+        get { activeState.displayedLimit }
+        set { activeState.displayedLimit = newValue }
+    }
+
+    private var isShowingRecentEmptyOverlay: Bool {
+        get { activeState.isShowingRecentEmptyOverlay }
+        set { activeState.isShowingRecentEmptyOverlay = newValue }
+    }
+
     private weak var activeSettingsMenu: NSMenu?
     private var renderedByID: [String: RenderedSticker] = [:]
     private var errorsByID: [String: String] = [:]
@@ -62,7 +126,12 @@ final class StickerPanelViewController: NSViewController, StickerTileViewDelegat
     private let backgroundView = PanelBackgroundView()
     private let headerView = NSView()
     private let headerLine = NSView()
-    private let titleLabel = NSTextField(labelWithString: "最近表情")
+    private let tabControl = NSSegmentedControl(
+        labels: ["最近", "已保存"],
+        trackingMode: .selectOne,
+        target: nil,
+        action: nil
+    )
     private let subtitleLabel = NSTextField(labelWithString: "")
     private let refreshButton = NSButton()
     private let settingsButton = NSButton()
@@ -167,12 +236,17 @@ final class StickerPanelViewController: NSViewController, StickerTileViewDelegat
     private func configureHeader() {
         headerView.translatesAutoresizingMaskIntoConstraints = false
 
-        titleLabel.translatesAutoresizingMaskIntoConstraints = false
-        titleLabel.font = .systemFont(ofSize: 15, weight: .semibold)
-        titleLabel.textColor = .labelColor
-        titleLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
-        titleLabel.setContentHuggingPriority(.required, for: .horizontal)
-        headerView.addSubview(titleLabel)
+        tabControl.translatesAutoresizingMaskIntoConstraints = false
+        tabControl.segmentStyle = .rounded
+        tabControl.controlSize = .regular
+        tabControl.font = .systemFont(ofSize: 12, weight: .medium)
+        tabControl.selectedSegment = currentTab.rawValue
+        tabControl.target = self
+        tabControl.action = #selector(tabChanged(_:))
+        tabControl.toolTip = "切换“最近”与“已保存”"
+        tabControl.setWidth(54, forSegment: 0)
+        tabControl.setWidth(64, forSegment: 1)
+        headerView.addSubview(tabControl)
 
         subtitleLabel.translatesAutoresizingMaskIntoConstraints = false
         subtitleLabel.font = .systemFont(ofSize: 11, weight: .regular)
@@ -217,8 +291,8 @@ final class StickerPanelViewController: NSViewController, StickerTileViewDelegat
         headerView.addSubview(headerLine)
 
         NSLayoutConstraint.activate([
-            titleLabel.leadingAnchor.constraint(equalTo: headerView.leadingAnchor, constant: 16),
-            titleLabel.centerYAnchor.constraint(equalTo: headerView.centerYAnchor),
+            tabControl.leadingAnchor.constraint(equalTo: headerView.leadingAnchor, constant: 12),
+            tabControl.centerYAnchor.constraint(equalTo: headerView.centerYAnchor),
 
             settingsButton.trailingAnchor.constraint(equalTo: headerView.trailingAnchor, constant: -12),
             settingsButton.centerYAnchor.constraint(equalTo: headerView.centerYAnchor),
@@ -232,13 +306,36 @@ final class StickerPanelViewController: NSViewController, StickerTileViewDelegat
 
             subtitleLabel.trailingAnchor.constraint(equalTo: refreshButton.leadingAnchor, constant: -8),
             subtitleLabel.centerYAnchor.constraint(equalTo: headerView.centerYAnchor),
-            subtitleLabel.leadingAnchor.constraint(greaterThanOrEqualTo: titleLabel.trailingAnchor, constant: 8),
+            subtitleLabel.leadingAnchor.constraint(greaterThanOrEqualTo: tabControl.trailingAnchor, constant: 8),
 
             headerLine.leadingAnchor.constraint(equalTo: headerView.leadingAnchor),
             headerLine.trailingAnchor.constraint(equalTo: headerView.trailingAnchor),
             headerLine.bottomAnchor.constraint(equalTo: headerView.bottomAnchor),
             headerLine.heightAnchor.constraint(equalToConstant: 1)
         ])
+    }
+
+    // MARK: - Tabs
+
+    @objc private func tabChanged(_ sender: NSSegmentedControl) {
+        let tab = StickerPanelTab(rawValue: sender.selectedSegment) ?? .recent
+        selectTab(tab)
+    }
+
+    private func selectTab(_ tab: StickerPanelTab) {
+        guard tab != currentTab else { return }
+        for tile in gridView.tiles {
+            tile.resetHover()
+        }
+        hoveredStickerID = nil
+        currentTab = tab
+        tabControl.selectedSegment = tab.rawValue
+        updateContentPresentation()
+        updateHeaderSubtitle(refreshing: loadInFlight)
+        reloadGrid()
+        updateFooterText()
+        scrollToTop()
+        ensureVisibleRenders()
     }
 
     private func configureScrollView() {
@@ -486,7 +583,7 @@ final class StickerPanelViewController: NSViewController, StickerTileViewDelegat
         loadInFlight = true
         loadGeneration += 1
         let generation = loadGeneration
-        let hasReadyData = !stickers.isEmpty && currentFailure == nil
+        let hasReadyData = !recentState.stickers.isEmpty && currentFailure == nil
 
         if !hasReadyData {
             showLoadingStatus()
@@ -531,12 +628,9 @@ final class StickerPanelViewController: NSViewController, StickerTileViewDelegat
         case .failure(let failure):
             currentFailure = failure
             currentRenderer = nil
-            stickers = []
-            stickersByID = [:]
-            recentCount = 0
-            displayedLimit = 0
-            olderUnlocked = false
-            isShowingRecentEmptyOverlay = false
+            recentState = TabState()
+            favoritesState = TabState()
+            persistedIDs = []
             hoveredStickerID = nil
             gridView.reloadTiles(count: 0)
             stopWatcher()
@@ -547,32 +641,56 @@ final class StickerPanelViewController: NSViewController, StickerTileViewDelegat
             currentFailure = nil
             currentRenderer = snapshot.renderer
             let oldFirstID = stickers.first?.id
-            let changed = snapshot.stickers != stickers || snapshot.account.accountDirectory != currentAccountDirectory
+            let accountChanged = snapshot.account.accountDirectory != currentAccountDirectory
+            let changed = snapshot.stickers != recentState.stickers
+                || snapshot.persistedIDs != persistedIDs
+                || accountChanged
             currentAccountDirectory = snapshot.account.accountDirectory
 
             let failedIDs = Set(errorsByID.keys)
             if changed {
-                let previousLimit = displayedLimit
-                stickers = snapshot.stickers
-                rebuildIndex()
-                let currentIDs = Set(stickers.map(\.id))
-                // Keep rendered outputs only for unchanged sticker variants;
-                // a changed source file (same ID, new mtime/size/encoding) must
-                // be re-rendered with the new cache key.
+                persistedIDs = snapshot.persistedIDs
+
+                // Recent tab: merged cache + persisted list with recency window.
+                let previousLimit = recentState.displayedLimit
+                let previousOlderUnlocked = recentState.olderUnlocked
+                recentState.stickers = snapshot.stickers
+                recentState.stickersByID = Self.makeIndex(snapshot.stickers)
+                recentState.recentCount = StickerRecency.recentCount(in: snapshot.stickers, now: Date())
+                if previousOlderUnlocked {
+                    recentState.displayedLimit = min(snapshot.stickers.count, max(previousLimit, Self.pageSize))
+                } else {
+                    let base = previousLimit > 0 ? previousLimit : Self.pageSize
+                    recentState.displayedLimit = min(recentState.recentCount, max(Self.pageSize, base))
+                }
+                recentState.olderUnlocked = previousOlderUnlocked
+
+                // Favorites tab: every persisted sticker, newest use first. The
+                // values come from the merged list so render cache entries are
+                // shared between tabs for the same ID.
+                let favorites = snapshot.stickers.filter { snapshot.persistedIDs.contains($0.id) }
+                favoritesState = TabState(
+                    stickers: favorites,
+                    stickersByID: Self.makeIndex(favorites),
+                    recentCount: favorites.count,
+                    olderUnlocked: false,
+                    displayedLimit: favorites.count,
+                    isShowingRecentEmptyOverlay: false
+                )
+
+                // Keep rendered outputs only for unchanged sticker variants; a
+                // changed source file (same ID, new mtime/size/encoding) must be
+                // re-rendered with the new cache key. Compare against the merged
+                // list, which is a superset of the favorites list.
+                let mergedStickers = recentState.stickers
+                let mergedIndex = recentState.stickersByID
                 renderedByID = renderedByID.filter { id, rendered in
-                    guard let index = stickersByID[id], index < stickers.count else { return false }
-                    return stickers[index] == rendered.sticker
+                    guard let index = mergedIndex[id], index < mergedStickers.count else { return false }
+                    return mergedStickers[index] == rendered.sticker
                 }
                 // Allow failed stickers to retry after a data refresh.
                 errorsByID.removeAll(keepingCapacity: true)
-                requestedIDs = requestedIDs.intersection(currentIDs).subtracting(failedIDs)
-                recentCount = StickerRecency.recentCount(in: stickers, now: Date())
-                if olderUnlocked {
-                    displayedLimit = min(stickers.count, max(previousLimit, Self.pageSize))
-                } else {
-                    let base = previousLimit > 0 ? previousLimit : Self.pageSize
-                    displayedLimit = min(recentCount, max(Self.pageSize, base))
-                }
+                requestedIDs = requestedIDs.intersection(Set(mergedStickers.map(\.id))).subtracting(failedIDs)
                 hoveredStickerID = nil
                 reloadGrid()
                 let newFirstID = stickers.first?.id
@@ -596,12 +714,13 @@ final class StickerPanelViewController: NSViewController, StickerTileViewDelegat
         }
     }
 
-    private func rebuildIndex() {
-        stickersByID.removeAll(keepingCapacity: true)
-        stickersByID.reserveCapacity(stickers.count)
-        for (index, sticker) in stickers.enumerated() {
-            stickersByID[sticker.id] = index
+    private static func makeIndex(_ list: [Sticker]) -> [String: Int] {
+        var map: [String: Int] = [:]
+        map.reserveCapacity(list.count)
+        for (index, sticker) in list.enumerated() {
+            map[sticker.id] = index
         }
+        return map
     }
 
     private func reloadGrid() {
@@ -630,9 +749,24 @@ final class StickerPanelViewController: NSViewController, StickerTileViewDelegat
 
     private func updateContentPresentation() {
         statusSpinner.stopAnimation(nil)
-        if !stickers.isEmpty && recentCount == 0 && displayedLimit == 0 && !olderUnlocked {
-            showRecentEmptyStatus()
+        if currentFailure != nil {
             return
+        }
+        if loadInFlight && stickers.isEmpty {
+            showLoadingStatus()
+            return
+        }
+        switch currentTab {
+        case .recent:
+            if !stickers.isEmpty && recentCount == 0 && displayedLimit == 0 && !olderUnlocked {
+                showRecentEmptyStatus()
+                return
+            }
+        case .favorites:
+            if stickers.isEmpty {
+                showFavoritesEmptyStatus()
+                return
+            }
         }
         isShowingRecentEmptyOverlay = false
         statusContainer.isHidden = true
@@ -640,8 +774,23 @@ final class StickerPanelViewController: NSViewController, StickerTileViewDelegat
     }
 
     private func updateHeaderSubtitle(refreshing: Bool) {
+        if currentFailure != nil {
+            subtitleLabel.stringValue = "读取失败"
+            subtitleLabel.toolTip = nil
+            return
+        }
         if stickers.isEmpty {
             subtitleLabel.stringValue = refreshing ? "正在读取…" : ""
+            subtitleLabel.toolTip = nil
+            return
+        }
+        if currentTab == .favorites {
+            var text = "共 \(stickers.count) 个 · 最近使用在前"
+            if refreshing {
+                text += " · 刷新中…"
+            }
+            subtitleLabel.stringValue = text
+            subtitleLabel.toolTip = "微信本地保存的全部表情（收藏、已添加的表情包、表情搜索缓存），按最近使用时间排序"
             return
         }
         let days = Self.recentWindowDays
@@ -734,6 +883,27 @@ final class StickerPanelViewController: NSViewController, StickerTileViewDelegat
         statusDetail.stringValue = "共找到 \(stickers.count) 个更早的表情，可以继续往前翻看。"
         statusPrimaryButton.title = "查看更早的表情"
         statusPrimaryButton.isHidden = false
+        statusSecondaryButton.isHidden = true
+        statusSecondaryButton.title = ""
+        hoverLabel.stringValue = ""
+        loadMoreButton.isHidden = true
+    }
+
+    private func showFavoritesEmptyStatus() {
+        isShowingRecentEmptyOverlay = false
+        statusContainer.isHidden = false
+        scrollView.isHidden = true
+
+        statusSpinner.stopAnimation(nil)
+        statusSpinner.isHidden = true
+        statusIcon.isHidden = false
+        let config = NSImage.SymbolConfiguration(pointSize: 30, weight: .regular)
+        statusIcon.image = NSImage(systemSymbolName: "heart", accessibilityDescription: nil)?
+            .withSymbolConfiguration(config)
+        statusTitle.stringValue = "还没有已保存的表情"
+        statusDetail.stringValue = "在微信里收藏表情或添加表情包后，会显示在这里。"
+        statusPrimaryButton.title = ""
+        statusPrimaryButton.isHidden = true
         statusSecondaryButton.isHidden = true
         statusSecondaryButton.title = ""
         hoverLabel.stringValue = ""
@@ -999,17 +1169,19 @@ final class StickerPanelViewController: NSViewController, StickerTileViewDelegat
 
     private func handleRenderResult(stickerID: String, result: Result<RenderedSticker, Error>) {
         requestedIDs.remove(stickerID)
-        guard let index = stickersByID[stickerID], index < stickers.count else {
+        // The merged (recent) list is the canonical superset of both tabs; it
+        // contains the same Sticker values as the favorites list for shared IDs.
+        guard let index = recentState.stickersByID[stickerID], index < recentState.stickers.count else {
             return // sticker was removed while rendering
         }
-        let currentSticker = stickers[index]
+        let currentSticker = recentState.stickers[index]
         switch result {
         case .success(let rendered):
             if rendered.sticker != currentSticker {
                 // A newer variant of this ID replaced the source while the old
                 // render was in flight; request the current one instead.
                 renderedByID.removeValue(forKey: stickerID)
-                requestRenders(in: index...index)
+                ensureVisibleRenders()
                 refreshTile(stickerID: stickerID)
                 return
             }
@@ -1068,6 +1240,8 @@ final class StickerPanelViewController: NSViewController, StickerTileViewDelegat
         let statusTitle: String
         let statusDetail: String
         let subtitle: String
+        let isFavoritesTab: Bool
+        let favoritesCount: Int
     }
 
     func debugSnapshotStats() -> SnapshotStats {
@@ -1097,7 +1271,9 @@ final class StickerPanelViewController: NSViewController, StickerTileViewDelegat
             isRecentEmptyOverlay: isShowingRecentEmptyOverlay,
             statusTitle: statusTitle.stringValue,
             statusDetail: statusDetail.stringValue,
-            subtitle: subtitleLabel.stringValue
+            subtitle: subtitleLabel.stringValue,
+            isFavoritesTab: currentTab == .favorites,
+            favoritesCount: favoritesState.stickers.count
         )
     }
 
@@ -1129,6 +1305,22 @@ final class StickerPanelViewController: NSViewController, StickerTileViewDelegat
     var debugFooterText: String { hoverLabel.stringValue }
     var debugLoadMoreTitle: String { loadMoreButton.title }
     var debugLoadMoreHidden: Bool { loadMoreButton.isHidden }
+    var debugTabLabels: [String] {
+        (0..<tabControl.segmentCount).map { tabControl.label(forSegment: $0) ?? "" }
+    }
+    var debugTabIndex: Int { currentTab.rawValue }
+
+    func debugSelectTab(favorites: Bool) {
+        selectTab(favorites ? .favorites : .recent)
+    }
+
+    /// Simulates a real click on the header segmented control (sets the
+    /// selected segment and fires its target/action).
+    func debugClickTabSegment(_ segment: Int) {
+        guard segment >= 0, segment < tabControl.segmentCount else { return }
+        tabControl.selectedSegment = segment
+        tabControl.sendAction(tabControl.action, to: tabControl.target)
+    }
 
     func debugMakeSettingsMenu() -> NSMenu {
         makeSettingsMenu()

@@ -20,7 +20,8 @@ public struct WeChatAccount: Equatable, Sendable {
         accountDirectory.appendingPathComponent("business/emoticon", isDirectory: true)
     }
 
-    /// Saved/favourited stickers (one encrypted file per sticker).
+    /// Persisted stickers (favourites, added sticker packs, ...; one encrypted
+    /// file per sticker).
     public var persistDirectory: URL {
         emoticonBusinessDirectory.appendingPathComponent("Persist", isDirectory: true)
     }
