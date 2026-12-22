@@ -558,10 +558,15 @@ final class StickerPanelViewController: NSViewController, StickerTileViewDelegat
         } else {
             paths.append(store.config.xwechatRoot.path)
         }
-        watcher.start(paths: paths) { [weak self] in
+        let started = watcher.start(paths: paths) { [weak self] in
             self?.reload()
         }
-        watcherStarted = true
+        if started {
+            watcherStarted = true
+        } else {
+            // Keep watcherStarted false so a later handle(state:) retries.
+            StickerLog.watcher.notice("sticker watcher did not start; auto-refresh inactive until next refresh")
+        }
     }
 
     private func stopWatcher() {

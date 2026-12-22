@@ -296,31 +296,42 @@ public final class StickerRenderer {
 
     /// Categorized failure logging: distinguishes decryption, wxgf container,
     /// media conversion (ffmpeg), thumbnail and cache IO failures so a missing
-    /// sticker can be diagnosed from the unified log.
+    /// sticker can be diagnosed from the unified log. Error details are logged
+    /// as private because filesystem/ffmpeg messages can contain local paths.
     private static func logFailure(_ error: Error, sticker: Sticker) {
         let id = sticker.shortID
+        let stage: String
+        let detail: String
         if let renderError = error as? StickerRenderError {
             switch renderError {
             case .cancelled:
                 StickerLog.render.debug("render cancelled id=\(id, privacy: .public)")
+                return
             case .decryptionFailed:
-                StickerLog.render.error("render failed id=\(id, privacy: .public) stage=decrypt: \(renderError.localizedDescription, privacy: .public)")
+                stage = "decrypt"
             case .unsupportedFormat:
-                StickerLog.render.error("render failed id=\(id, privacy: .public) stage=sniff: \(renderError.localizedDescription, privacy: .public)")
+                stage = "sniff"
             case .invalidWXGFHeader:
-                StickerLog.render.error("render failed id=\(id, privacy: .public) stage=wxgf-header: \(renderError.localizedDescription, privacy: .public)")
+                stage = "wxgf-header"
             case .thumbnailFailed:
-                StickerLog.render.error("render failed id=\(id, privacy: .public) stage=thumbnail: \(renderError.localizedDescription, privacy: .public)")
+                stage = "thumbnail"
             case .ioFailed:
-                StickerLog.render.error("render failed id=\(id, privacy: .public) stage=cache-io: \(renderError.localizedDescription, privacy: .public)")
+                stage = "cache-io"
             }
+            detail = renderError.localizedDescription
         } else if let wxgfError = error as? WXGFError {
-            StickerLog.render.error("render failed id=\(id, privacy: .public) stage=wxgf-container: \(wxgfError.localizedDescription, privacy: .public)")
+            stage = "wxgf-container"
+            detail = wxgfError.localizedDescription
         } else if let ffmpegError = error as? FFmpegError {
-            StickerLog.render.error("render failed id=\(id, privacy: .public) stage=ffmpeg: \(ffmpegError.localizedDescription, privacy: .public)")
+            stage = "ffmpeg"
+            detail = ffmpegError.localizedDescription
         } else {
-            StickerLog.render.error("render failed id=\(id, privacy: .public) stage=unknown: \(error.localizedDescription, privacy: .public)")
+            stage = "unknown"
+            let ns = error as NSError
+            StickerLog.render.error("render failed id=\(id, privacy: .public) stage=\(stage, privacy: .public) domain=\(ns.domain, privacy: .public) code=\(ns.code) detail=\(error.localizedDescription, privacy: .private)")
+            return
         }
+        StickerLog.render.error("render failed id=\(id, privacy: .public) stage=\(stage, privacy: .public) detail=\(detail, privacy: .private)")
     }
 
     private func processPipeline(sticker: Sticker, isCancelled: () -> Bool) throws -> RenderedSticker {

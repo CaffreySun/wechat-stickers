@@ -247,6 +247,42 @@ final class SeedFinderTests: XCTestCase {
         ))
     }
 
+    func testResolveBoundedScanFallbackFindsSeedInSmallFile() throws {
+        let fixture = try makeFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        // No config.ini / isolateinfo / kvcomm / radium cache: only a small
+        // unrelated app_data file contains the UIN, so only the bounded
+        // small-file scan can find it.
+        let smallFile = fixture.documents.appendingPathComponent("app_data/misc/note.txt")
+        try TestSupport.write(Data("uid=123456789 ready".utf8), to: smallFile)
+        let support = fixture.root.appendingPathComponent("support", isDirectory: true)
+
+        let result = try XCTUnwrap(SeedFinder.resolve(
+            account: fixture.account,
+            documentsDirectory: fixture.documents,
+            supportDirectory: support,
+            allowSlowScan: true
+        ))
+        XCTAssertEqual(result.seed, "123456789")
+        XCTAssertEqual(result.source, "bounded-scan")
+        XCTAssertEqual(SeedStore.loadSeed(wxid: fixture.account.wxid, supportDirectory: support), "123456789")
+    }
+
+    func testResolveBoundedScanReturnsNilWithoutCandidates() throws {
+        let fixture = try makeFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        let smallFile = fixture.documents.appendingPathComponent("app_data/misc/readme.txt")
+        try TestSupport.write(Data("no number here".utf8), to: smallFile)
+        let support = fixture.root.appendingPathComponent("support", isDirectory: true)
+
+        XCTAssertNil(SeedFinder.resolve(
+            account: fixture.account,
+            documentsDirectory: fixture.documents,
+            supportDirectory: support,
+            allowSlowScan: true
+        ))
+    }
+
     func testResolveReturnsNilWhenAccountHasNoStickers() throws {
         let root = TestSupport.tempDirectory("wc-seed-empty")
         defer { try? FileManager.default.removeItem(at: root) }

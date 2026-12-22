@@ -1,5 +1,6 @@
 import Foundation
 import CoreServices
+import WeChatStickersCore
 
 /// Lightweight FSEvents watcher that coalesces bursts of changes into a single
 /// debounced callback on the main queue. Used to refresh the sticker list while
@@ -19,11 +20,17 @@ final class DirectoryWatcher {
         stop()
     }
 
-    func start(paths: [String], onChange: @escaping () -> Void) {
+    /// Starts watching `paths`. Returns false when no path exists, the stream
+    /// cannot be created, or FSEvents refuses to start; callers must only
+    /// consider the watcher active after a `true` return.
+    @discardableResult
+    func start(paths: [String], onChange: @escaping () -> Void) -> Bool {
         stop()
         let existingPaths = paths.filter { FileManager.default.fileExists(atPath: $0) }
-        guard !existingPaths.isEmpty else { return }
-        self.onChange = onChange
+        guard !existingPaths.isEmpty else {
+            StickerLog.watcher.notice("fsevents: no existing watch paths (requested=\(paths.count))")
+            return false
+        }
 
         var context = FSEventStreamContext(
             version: 0,
@@ -50,11 +57,22 @@ final class DirectoryWatcher {
             FSEventStreamEventId(kFSEventStreamEventIdSinceNow),
             0.3,
             flags
-        ) else { return }
+        ) else {
+            StickerLog.watcher.error("fsevents: FSEventStreamCreate failed (paths=\(existingPaths.count))")
+            return false
+        }
 
         FSEventStreamSetDispatchQueue(newStream, queue)
-        FSEventStreamStart(newStream)
+        guard FSEventStreamStart(newStream) else {
+            FSEventStreamInvalidate(newStream)
+            FSEventStreamRelease(newStream)
+            StickerLog.watcher.error("fsevents: FSEventStreamStart failed (paths=\(existingPaths.count))")
+            return false
+        }
+        self.onChange = onChange
         self.stream = newStream
+        StickerLog.watcher.debug("fsevents: started (paths=\(existingPaths.count))")
+        return true
     }
 
     func stop() {

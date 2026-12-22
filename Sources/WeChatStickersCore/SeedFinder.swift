@@ -533,14 +533,12 @@ public enum SeedFinder {
         if let hit = scanRadiumWebCache(appData: appData, tested: &tested, validators: validators, accept: accept) {
             return hit
         }
-        StickerLog.seed.debug("source radium-cache: no valid seed found")
 
         // 5. Bounded small-file scan fallback.
         if allowSlowScan {
             if let hit = scanSmallFiles(appData: appData, tested: &tested, validators: validators, accept: accept) {
                 return hit
             }
-            StickerLog.seed.debug("source bounded-scan: no valid seed found")
         } else {
             StickerLog.seed.debug("source bounded-scan: skipped (allowSlowScan=false)")
         }
@@ -558,6 +556,7 @@ public enum SeedFinder {
         let fm = FileManager.default
         let profilesRoot = appData.appendingPathComponent("radium/web/profiles", isDirectory: true)
         guard let profiles = try? fm.contentsOfDirectory(at: profilesRoot, includingPropertiesForKeys: [.isDirectoryKey], options: [.skipsHiddenFiles]) else {
+            StickerLog.seed.debug("radium-cache scan: profiles directory unavailable")
             return nil
         }
         var entries: [(url: URL, mtime: Date, size: Int)] = []
@@ -579,6 +578,9 @@ public enum SeedFinder {
         let selected = entries.prefix(300)
         var totalBytes = 0
         let maxBytes = 20 * 1024 * 1024
+        var readFiles = 0
+        var evaluatedCandidates = 0
+        var cappedByByteBudget = false
 
         func scanText(_ text: String) -> SeedDiscoveryResult? {
             let patterns = [
@@ -593,6 +595,7 @@ public enum SeedFinder {
                     let candidate = ns.substring(with: match.range(at: 1))
                     guard isDecimalUIN(candidate), !tested.contains(candidate) else { continue }
                     tested.insert(candidate)
+                    evaluatedCandidates += 1
                     if validate(seed: candidate, with: validators) {
                         return accept(candidate, "radium-cache")
                     }
@@ -602,9 +605,13 @@ public enum SeedFinder {
         }
 
         for entry in selected {
-            if totalBytes + entry.size > maxBytes { break }
+            if totalBytes + entry.size > maxBytes {
+                cappedByByteBudget = true
+                break
+            }
             totalBytes += entry.size
             guard let data = try? Data(contentsOf: entry.url, options: .mappedIfSafe) else { continue }
+            readFiles += 1
             // Cheap byte prefilter before string conversion.
             if data.range(of: Data("uin=".utf8)) == nil && data.range(of: Data("bind_wx_uin".utf8)) == nil {
                 continue
@@ -614,6 +621,7 @@ public enum SeedFinder {
                 return hit
             }
         }
+        StickerLog.seed.debug("radium-cache scan: profiles=\(profiles.count) entries=\(entries.count) selected=\(selected.count) readFiles=\(readFiles) bytes=\(totalBytes) validatedCandidates=\(evaluatedCandidates) byteBudgetCapped=\(cappedByByteBudget)")
         return nil
     }
 
@@ -634,16 +642,25 @@ public enum SeedFinder {
             includingPropertiesForKeys: [.isDirectoryKey, .isRegularFileKey, .fileSizeKey],
             options: [.skipsHiddenFiles, .skipsPackageDescendants],
             errorHandler: { _, _ in true }
-        ) else { return nil }
+        ) else {
+            StickerLog.seed.debug("bounded-scan: app_data unavailable; skipping")
+            return nil
+        }
 
         var candidateBuffer = Set<String>()
         var scannedFiles = 0
+        var validatedCandidates = 0
+        var budgetExhausted = false
 
         func flush() -> SeedDiscoveryResult? {
             for candidate in candidateBuffer {
-                if Date().timeIntervalSince(start) > budget { return nil }
+                if Date().timeIntervalSince(start) > budget {
+                    budgetExhausted = true
+                    return nil
+                }
                 guard !tested.contains(candidate) else { continue }
                 tested.insert(candidate)
+                validatedCandidates += 1
                 if validate(seed: candidate, with: validators) {
                     return accept(candidate, "bounded-scan")
                 }
@@ -653,7 +670,10 @@ public enum SeedFinder {
         }
 
         for case let url as URL in enumerator {
-            if Date().timeIntervalSince(start) > budget { break }
+            if Date().timeIntervalSince(start) > budget {
+                budgetExhausted = true
+                break
+            }
             let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .isRegularFileKey, .fileSizeKey])
             if values?.isDirectory == true {
                 let name = url.lastPathComponent
@@ -678,9 +698,12 @@ public enum SeedFinder {
             }
             if candidateBuffer.count >= 64 {
                 if let hit = flush() { return hit }
+                if budgetExhausted { break }
             }
         }
-        _ = scannedFiles
-        return flush()
+        if let hit = flush() { return hit }
+        let elapsedMs = Int(Date().timeIntervalSince(start) * 1000)
+        StickerLog.seed.debug("bounded-scan: scannedFiles=\(scannedFiles) validatedCandidates=\(validatedCandidates) elapsedMs=\(elapsedMs) budgetExhausted=\(budgetExhausted)")
+        return nil
     }
 }
